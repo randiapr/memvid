@@ -87,33 +87,15 @@ pub(super) fn try_tantivy_search(
     if search_hits.is_empty() {
         // Fall back to legacy lex search when Tantivy yields no hits. This avoids silent
         // zero-hit responses when the analyzer drops tokens (e.g., qtoken_123).
-        // BUT only fall back if lex_index actually exists and has data.
-        let has_lex_data = memvid
-            .toc
-            .indexes
-            .lex
-            .as_ref()
-            .is_some_and(|manifest| manifest.bytes_length > 0);
-        if has_lex_data {
-            memvid.ensure_lex_index()?;
-            return Ok(Some(super::fallback::search_with_lex_fallback(
-                memvid,
-                parsed,
-                query_tokens,
-                request,
-                params,
-                start_time,
-                candidate_filter,
-            )?));
-        }
-        // No lex fallback available, return empty Tantivy results
-        let elapsed = start_time.elapsed().as_millis();
-        return Ok(Some(super::helpers::empty_search_response(
-            request.query.clone(),
-            params.clone(),
-            elapsed,
-            crate::types::SearchEngineKind::Tantivy,
-        )));
+        return legacy_lex_fallback_or_empty(
+            memvid,
+            parsed,
+            query_tokens,
+            request,
+            params,
+            start_time,
+            candidate_filter,
+        );
     }
 
     let snippet_window = request.snippet_chars.max(80);
@@ -238,9 +220,10 @@ pub(super) fn try_tantivy_search(
     }
 
     if evaluated.is_empty() {
+        // Reached when every Tantivy hit was culled, e.g. a stem-only match ("camping"
+        // matched "camps") that the literal AND evaluation rejects.
         tracing::debug!("tantivy evaluation produced zero hits; falling back to legacy lex",);
-        memvid.ensure_lex_index()?;
-        return Ok(Some(super::fallback::search_with_lex_fallback(
+        return legacy_lex_fallback_or_empty(
             memvid,
             parsed,
             query_tokens,
@@ -248,7 +231,7 @@ pub(super) fn try_tantivy_search(
             params,
             start_time,
             candidate_filter,
-        )?));
+        );
     }
 
     let total_slices: usize = evaluated
@@ -259,8 +242,7 @@ pub(super) fn try_tantivy_search(
         tracing::debug!(
             "tantivy evaluation produced zero total slices; falling back to legacy lex",
         );
-        memvid.ensure_lex_index()?;
-        return Ok(Some(super::fallback::search_with_lex_fallback(
+        return legacy_lex_fallback_or_empty(
             memvid,
             parsed,
             query_tokens,
@@ -268,7 +250,7 @@ pub(super) fn try_tantivy_search(
             params,
             start_time,
             candidate_filter,
-        )?));
+        );
     }
 
     let offset = parse_cursor(request.cursor.as_deref(), total_slices)?;
@@ -385,6 +367,45 @@ pub(super) fn try_tantivy_search(
         engine: SearchEngineKind::Tantivy,
         stale_index_skips: stale_skips,
     }))
+}
+
+/// Legacy lexical search when Tantivy produced nothing usable, or an empty Tantivy response
+/// when the file has no legacy lex index. Files indexed with Tantivy never have one, so
+/// calling `search_with_lex_fallback` unconditionally fails them with `LexNotEnabled`.
+fn legacy_lex_fallback_or_empty(
+    memvid: &mut Memvid,
+    parsed: &ParsedQuery,
+    query_tokens: &[String],
+    request: &SearchRequest,
+    params: &SearchParams,
+    start_time: Instant,
+    candidate_filter: Option<&HashSet<FrameId>>,
+) -> Result<Option<SearchResponse>> {
+    let has_lex_data = memvid
+        .toc
+        .indexes
+        .lex
+        .as_ref()
+        .is_some_and(|manifest| manifest.bytes_length > 0);
+    if has_lex_data {
+        memvid.ensure_lex_index()?;
+        return Ok(Some(super::fallback::search_with_lex_fallback(
+            memvid,
+            parsed,
+            query_tokens,
+            request,
+            params,
+            start_time,
+            candidate_filter,
+        )?));
+    }
+    let elapsed = start_time.elapsed().as_millis();
+    Ok(Some(super::helpers::empty_search_response(
+        request.query.clone(),
+        params.clone(),
+        elapsed,
+        crate::types::SearchEngineKind::Tantivy,
+    )))
 }
 
 fn uri_matches(candidate: Option<&str>, expected: &str) -> bool {
